@@ -16,6 +16,7 @@ use crate::ubus;
 const CONFIG_PATH: &str = "/data/local/tmp/sms_forward.json";
 const STATE_PATH: &str = "/data/local/tmp/sms_forward_state.json";
 const MAX_LOG_ENTRIES: usize = 200;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAYS: [u64; 3] = [5, 15, 60];
@@ -359,17 +360,118 @@ fn format_message(sms: &DecodedSms) -> String {
     )
 }
 
-fn http_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)))
-        .build()
-        .into()
+type LocalProxy = (String, String, String);
+
+fn is_local_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (seg0 & 0xfe00) == 0xfc00 // unique-local fc00::/7 (includes Tailscale fd7a:115c:a1e0::/48)
+}
+
+/// Only route public hosts through Mihomo's loopback HTTP proxy so local LAN,
+/// loopback and Tailscale webhooks stay reachable directly even in Global mode.
+fn should_proxy_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => !is_local_ipv4(v4),
+            std::net::IpAddr::V6(v6) => !is_local_ipv6(v6),
+        };
+    }
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || !h.contains('.') {
+        return false;
+    }
+    !(h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".ts.net")
+        || h.ends_with(".lan"))
+}
+
+fn format_send_error(dest: &str, detail: &str, via_mihomo: bool, secrets: &[&str]) -> String {
+    let mut clean = detail.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            clean = clean.replace(secret, "[redacted]");
+        }
+    }
+    if via_mihomo {
+        format!("{dest} (via Mihomo): {clean}")
+    } else {
+        format!("{dest}: {clean}")
+    }
+}
+
+fn send_http(
+    dest: &str,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    proxy: Option<&LocalProxy>,
+    secrets: &[&str],
+) -> Result<(), String> {
+    let use_proxy = proxy.filter(|_| should_proxy_url(url));
+    let via_mihomo = use_proxy.is_some();
+    let mut builder = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS));
+    let mut all_secrets: Vec<&str> = secrets.to_vec();
+    if let Some((addr, user, secret)) = use_proxy {
+        all_secrets.push(secret.as_str());
+        let p = reqwest::Proxy::all(format!("http://{addr}"))
+            .map_err(|_| format!("{dest} (via Mihomo): cannot configure local proxy"))?
+            .basic_auth(user, secret);
+        builder = builder.proxy(p);
+    }
+    let client = builder.build().map_err(|e| {
+        format_send_error(dest, &e.without_url().to_string(), via_mihomo, &all_secrets)
+    })?;
+    let mut req = match method {
+        "PUT" => client.put(url),
+        _ => client.post(url),
+    };
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = req.body(body).send().map_err(|e| {
+        let detail = crate::esim_native::transport_error(&e.without_url());
+        format_send_error(dest, &detail, via_mihomo, &all_secrets)
+    })?;
+    check_http_status(resp.status().as_u16(), dest, via_mihomo)
 }
 
 fn forward_to(
     dest: &ForwardDestination,
     sms: &DecodedSms,
-    agent: &ureq::Agent,
+    proxy: Option<&LocalProxy>,
 ) -> Result<(), String> {
     match dest {
         ForwardDestination::Telegram {
@@ -383,12 +485,15 @@ fn forward_to(
                 "text": format_message(sms),
                 "disable_notification": silent,
             });
-            let resp = agent
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .send(body.to_string().as_bytes())
-                .map_err(|e| format!("telegram: {e}"))?;
-            check_http_status(resp.status().into(), "telegram")
+            send_http(
+                "telegram",
+                "POST",
+                &url,
+                &[("Content-Type", "application/json")],
+                body.to_string().into_bytes(),
+                proxy,
+                &[bot_token.as_str()],
+            )
         }
         ForwardDestination::Webhook {
             url,
@@ -405,19 +510,24 @@ fn forward_to(
                 },
                 "timestamp": now_ts(),
             });
-            let body_bytes = body.to_string();
-            let mut req = match method.to_uppercase().as_str() {
-                "PUT" => agent.put(url),
-                _ => agent.post(url),
-            };
-            req = req.header("Content-Type", "application/json");
+            let verb = if method.eq_ignore_ascii_case("PUT") { "PUT" } else { "POST" };
+            let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 1);
+            hdrs.push(("Content-Type", "application/json"));
+            let mut secrets: Vec<&str> = Vec::with_capacity(headers.len() + 1);
+            secrets.push(url.as_str());
             for h in headers {
-                req = req.header(&h.name, &h.value);
+                hdrs.push((h.name.as_str(), h.value.as_str()));
+                secrets.push(h.value.as_str());
             }
-            let resp = req
-                .send(body_bytes.as_bytes())
-                .map_err(|e| format!("webhook: {e}"))?;
-            check_http_status(resp.status().into(), "webhook")
+            send_http(
+                "webhook",
+                verb,
+                url,
+                &hdrs,
+                body.to_string().into_bytes(),
+                proxy,
+                &secrets,
+            )
         }
         ForwardDestination::Sms { forward_number } => {
             let text = format_message(sms);
@@ -445,15 +555,23 @@ fn forward_to(
         }
         ForwardDestination::Ntfy { url, topic, token } => {
             let full_url = format!("{}/{}", url.trim_end_matches('/'), topic);
-            let mut req = agent.post(&full_url);
-            req = req.header("Title", &format!("SMS from {}", sms.sender));
-            if let Some(t) = token {
-                req = req.header("Authorization", &format!("Bearer {t}"));
+            let title = format!("SMS from {}", sms.sender);
+            let auth = token.as_ref().map(|t| format!("Bearer {t}"));
+            let mut hdrs = vec![("Title", title.as_str())];
+            let mut secrets = Vec::new();
+            if let (Some(header), Some(raw)) = (auth.as_deref(), token.as_deref()) {
+                hdrs.push(("Authorization", header));
+                secrets.push(raw);
             }
-            let resp = req
-                .send(sms.content.as_bytes())
-                .map_err(|e| format!("ntfy: {e}"))?;
-            check_http_status(resp.status().into(), "ntfy")
+            send_http(
+                "ntfy",
+                "POST",
+                &full_url,
+                &hdrs,
+                sms.content.as_bytes().to_vec(),
+                proxy,
+                &secrets,
+            )
         }
         ForwardDestination::Discord { webhook_url } => {
             let text = format_message(sms);
@@ -464,28 +582,36 @@ fn forward_to(
                 text
             };
             let body = json!({ "content": text });
-            let resp = agent
-                .post(webhook_url)
-                .header("Content-Type", "application/json")
-                .send(body.to_string().as_bytes())
-                .map_err(|e| format!("discord: {e}"))?;
-            check_http_status(resp.status().into(), "discord")
+            send_http(
+                "discord",
+                "POST",
+                webhook_url,
+                &[("Content-Type", "application/json")],
+                body.to_string().into_bytes(),
+                proxy,
+                &[webhook_url.as_str()],
+            )
         }
         ForwardDestination::Slack { webhook_url } => {
             let body = json!({ "text": format_message(sms) });
-            let resp = agent
-                .post(webhook_url)
-                .header("Content-Type", "application/json")
-                .send(body.to_string().as_bytes())
-                .map_err(|e| format!("slack: {e}"))?;
-            check_http_status(resp.status().into(), "slack")
+            send_http(
+                "slack",
+                "POST",
+                webhook_url,
+                &[("Content-Type", "application/json")],
+                body.to_string().into_bytes(),
+                proxy,
+                &[webhook_url.as_str()],
+            )
         }
     }
 }
 
-fn check_http_status(status: u16, dest: &str) -> Result<(), String> {
+fn check_http_status(status: u16, dest: &str, via_mihomo: bool) -> Result<(), String> {
     if (200..300).contains(&status) {
         Ok(())
+    } else if status == 407 && via_mihomo {
+        Err(format!("{dest} (via Mihomo): HTTP 407 proxy authentication changed"))
     } else if status == 429 {
         Err(format!("{dest}: HTTP 429 rate limited"))
     } else if (400..500).contains(&status) {
@@ -906,10 +1032,13 @@ pub struct SmsForwarder {
     /// Sends on `event_loop`'s channel, so a returning link wakes the loop
     /// out of a backed-off sleep. `None` once the SMS event channel closed.
     wake: Mutex<Option<mpsc::Sender<Value>>>,
+    /// Optional Mihomo handle for routing public HTTP/HTTPS forwards through
+    /// its authenticated loopback proxy when running in Rule/Global mode.
+    mihomo: Option<Arc<crate::mihomo::Mihomo>>,
 }
 
 impl SmsForwarder {
-    pub fn new() -> Self {
+    pub fn with_mihomo(mihomo: Arc<crate::mihomo::Mihomo>) -> Self {
         let config = fs::read_to_string(CONFIG_PATH)
             .ok()
             .and_then(|s| serde_json::from_str::<SmsForwardConfig>(&s).ok())
@@ -933,7 +1062,17 @@ impl SmsForwarder {
             wan_up_at: Mutex::new(None),
             wan_refresh: Mutex::new(WanRefresh::new()),
             wake: Mutex::new(None),
+            mihomo: Some(mihomo),
         }
+    }
+
+    fn local_proxy(&self) -> Option<LocalProxy> {
+        self.mihomo.as_deref().and_then(crate::mihomo::Mihomo::local_proxy)
+    }
+
+    fn send_once(&self, dest: &ForwardDestination, sms: &DecodedSms) -> Result<(), String> {
+        let proxy = self.local_proxy();
+        forward_to(dest, sms, proxy.as_ref())
     }
 
     /// Start the SMS forwarder with event-driven reception.
@@ -1003,7 +1142,11 @@ impl SmsForwarder {
                 true
             };
 
-            let got_wan = if !self.wan_connected.load(Ordering::Relaxed) {
+            let got_wan = if self.wan_connected.load(Ordering::Relaxed)
+                || crate::mihomo::egress::has_relay_route()
+            {
+                true
+            } else {
                 match self.refresh_wan() {
                     Some(connected) => {
                         eprintln!("[sms_forward] initial WAN state: connected={connected}");
@@ -1011,8 +1154,6 @@ impl SmsForwarder {
                     }
                     None => false,
                 }
-            } else {
-                true
             };
 
             if got_service && got_wan {
@@ -1089,11 +1230,15 @@ impl SmsForwarder {
         Some(connected)
     }
 
-    /// The WAN is up and has stayed up for `WAN_SETTLE`.
+    /// The WAN is ready when either an active Wi-Fi relay route exists or the
+    /// cellular bearer has stayed up for `WAN_SETTLE`.
     fn wan_ready(&self) -> bool {
-        let up_at = self.wan_up_at.lock().unwrap();
-        self.wan_connected.load(Ordering::Relaxed)
-            && up_at.is_some_and(|t| t.elapsed() >= WAN_SETTLE)
+        let cellular_ready = {
+            let up_at = self.wan_up_at.lock().unwrap();
+            self.wan_connected.load(Ordering::Relaxed)
+                && up_at.is_some_and(|t| t.elapsed() >= WAN_SETTLE)
+        };
+        wan_ready_with(cellular_ready, crate::mihomo::egress::has_relay_route())
     }
 
     /// Why a forward to `dest` must be held right now, or `None`.
@@ -1110,7 +1255,8 @@ impl SmsForwarder {
     fn held(&self) -> Held {
         let config = self.config.lock().unwrap();
         let state = self.state.lock().unwrap();
-        let wan_up = self.wan_connected.load(Ordering::Relaxed);
+        let wan_up = self.wan_connected.load(Ordering::Relaxed)
+            || crate::mihomo::egress::has_relay_route();
         held_state(&state.log, &config, wan_up, |dest| {
             self.link_blocker(dest).is_some()
         })
@@ -1255,7 +1401,6 @@ impl SmsForwarder {
             return;
         }
 
-        let agent = http_agent();
         let mut max_processed_id = after_id;
 
         for sms in &messages {
@@ -1306,7 +1451,7 @@ impl SmsForwarder {
                     continue;
                 }
 
-                let result = forward_with_retry(&rule.destination, sms, &agent);
+                let result = forward_with_retry(&rule.destination, sms, || self.local_proxy());
                 // A forward that was running when the link dropped is held too
                 let blocked = self.link_blocker(&rule.destination).is_some();
                 let pending = hold_after_failure(&result, blocked);
@@ -1379,7 +1524,6 @@ impl SmsForwarder {
         }
 
         let config = self.config.lock().unwrap().clone();
-        let agent = http_agent();
         let blocked = |dest: &ForwardDestination| self.link_blocker(dest).is_some();
 
         for entry in held {
@@ -1399,7 +1543,7 @@ impl SmsForwarder {
                         content: entry.content.clone(),
                         date: entry.date.clone(),
                     };
-                    let result = forward_with_retry(&dest, &sms, &agent);
+                    let result = forward_with_retry(&dest, &sms, || self.local_proxy());
                     let pending = hold_after_failure(&result, self.link_blocker(&dest).is_some());
                     let kind = destination_type_name(&dest);
                     std::thread::sleep(Duration::from_millis(INTER_RULE_DELAY_MS));
@@ -1440,15 +1584,20 @@ fn preview(s: &str, max: usize) -> String {
     }
 }
 
+fn wan_ready_with(cellular_ready: bool, relay_up: bool) -> bool {
+    cellular_ready || relay_up
+}
+
 fn forward_with_retry(
     dest: &ForwardDestination,
     sms: &DecodedSms,
-    agent: &ureq::Agent,
+    mut proxy_fn: impl FnMut() -> Option<LocalProxy>,
 ) -> Result<(), String> {
     let mut last_err = String::new();
 
     for attempt in 0..MAX_RETRIES {
-        match forward_to(dest, sms, agent) {
+        let proxy = proxy_fn();
+        match forward_to(dest, sms, proxy.as_ref()) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 eprintln!(
@@ -1816,8 +1965,6 @@ pub fn test_forward(state: &AppState, body: &[u8]) -> (u16, Value) {
         Err(e) => return (400, json!({"ok": false, "error": format!("invalid JSON: {e}")})),
     };
 
-    let _ = state; // keep signature consistent
-
     let test_sms = DecodedSms {
         id: 0,
         sender: "+1234567890".to_string(),
@@ -1825,8 +1972,7 @@ pub fn test_forward(state: &AppState, body: &[u8]) -> (u16, Value) {
         date: "2025-01-01 12:00:00".to_string(),
     };
 
-    let agent = http_agent();
-    match forward_to(&req.destination, &test_sms, &agent) {
+    match state.sms_forward.send_once(&req.destination, &test_sms) {
         Ok(()) => (200, json!({"ok": true, "data": {"status": "sent"}})),
         Err(e) => (502, json!({"ok": false, "error": e})),
     }
@@ -1955,8 +2101,7 @@ pub fn retry_forward(state: &AppState, body: &[u8]) -> (u16, Value) {
     };
 
     // Single attempt — no auto-retry for manual retries
-    let agent = http_agent();
-    let result = forward_to(&dest, &sms, &agent);
+    let result = state.sms_forward.send_once(&dest, &sms);
 
     // Update the log entry
     let mut fwd_state = state.sms_forward.state.lock().unwrap();
@@ -1983,6 +2128,7 @@ mod tests {
             wan_up_at: Mutex::new(None),
             wan_refresh: Mutex::new(WanRefresh::new()),
             wake: Mutex::new(None),
+            mihomo: None,
         }
     }
 
@@ -2592,5 +2738,131 @@ mod tests {
             !settle_pending(&mut log, (7, 2), None, false, 9),
             "already settled"
         );
+    }
+
+    #[test]
+    fn should_proxy_url_routes_public_and_bypasses_local_destinations() {
+        for public in [
+            "https://api.telegram.org/bot123:abc/sendMessage",
+            "https://discord.com/api/webhooks/1/x",
+            "https://hooks.slack.com/services/T/B/X",
+            "https://ntfy.sh/u60-alerts",
+            "https://149.154.167.220/hook",
+        ] {
+            assert!(should_proxy_url(public), "{public} should use Mihomo proxy");
+        }
+        for local in [
+            "http://127.0.0.1:8080/hook",
+            "http://localhost:8080/hook",
+            "http://sub.localhost/hook",
+            "http://192.168.0.10:8080/hook",
+            "http://10.0.0.2/hook",
+            "http://172.16.5.4/hook",
+            "http://169.254.1.2/hook",
+            "http://100.64.0.1:8080/hook",
+            "http://100.122.45.40:8080/hook",
+            "http://[::1]:8080/hook",
+            "http://[fe80::1]:8080/hook",
+            "http://[fd7a:115c:a1e0::1]:8080/hook",
+            "http://[::ffff:192.168.0.10]:8080/hook",
+            "http://nas:8080/hook",
+            "https://u60.home.arpa/hook",
+            "https://host.tailnet.ts.net/hook",
+            "http://printer.local/hook",
+            "http://server.lan/hook",
+            "not-a-url",
+        ] {
+            assert!(!should_proxy_url(local), "{local} should bypass Mihomo proxy");
+        }
+    }
+
+    #[test]
+    fn wan_ready_accepts_wifi_relay_without_cellular() {
+        assert!(wan_ready_with(false, true));
+        assert!(wan_ready_with(true, false));
+        assert!(wan_ready_with(true, true));
+        assert!(!wan_ready_with(false, false));
+    }
+
+    #[test]
+    fn format_send_error_scrubs_secrets_and_tags_mihomo() {
+        let err = format_send_error(
+            "telegram",
+            "failed with proxy-secret and 999:SuperBotToken",
+            true,
+            &["999:SuperBotToken", "proxy-secret"],
+        );
+        assert!(err.starts_with("telegram (via Mihomo): "));
+        assert!(!err.contains("proxy-secret"));
+        assert!(!err.contains("SuperBotToken"));
+        assert!(is_transient_error(&err));
+        assert!(is_transient_error(&check_http_status(407, "telegram", true).unwrap_err()));
+        assert!(!is_transient_error(&check_http_status(401, "telegram", true).unwrap_err()));
+        assert!(!is_transient_error(&check_http_status(407, "webhook", false).unwrap_err()));
+    }
+
+    #[test]
+    fn send_http_uses_authenticated_proxy_for_public_and_bypasses_for_loopback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            req
+        });
+
+        let proxy = (proxy_addr.to_string(), "u60-download".into(), "s3cr3t".into());
+        send_http(
+            "webhook",
+            "POST",
+            "http://example.invalid/hook",
+            &[("Content-Type", "application/json")],
+            b"{}".to_vec(),
+            Some(&proxy),
+            &[],
+        )
+        .unwrap();
+        let captured = proxy_thread.join().unwrap();
+        // base64("u60-download:s3cr3t") == "dTYwLWRvd25sb2FkOnMzY3IzdA=="
+        assert!(
+            captured.lines().any(|line| {
+                line.split_once(':').is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case("proxy-authorization")
+                        && v.trim() == "Basic dTYwLWRvd25sb2FkOnMzY3IzdA=="
+                })
+            }),
+            "expected basic proxy auth header, got:\n{captured}"
+        );
+
+        let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_thread = std::thread::spawn(move || {
+            let (mut stream, _) = local_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let dead_proxy = ("127.0.0.1:1".into(), "u60-download".into(), "s3cr3t".into());
+        send_http(
+            "webhook",
+            "POST",
+            &format!("http://{local_addr}/hook"),
+            &[("Content-Type", "application/json")],
+            b"{}".to_vec(),
+            Some(&dead_proxy),
+            &[],
+        )
+        .unwrap();
+        local_thread.join().unwrap();
     }
 }

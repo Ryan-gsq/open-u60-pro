@@ -323,10 +323,11 @@ impl Mihomo {
         }
     }
 
-    /// Loopback authenticated HTTP proxy credentials for Tailscale Clean DNS.
-    /// Returns `None` whenever Mihomo is off, in D3 backoff, restarting, or in
-    /// `Direct` mode so Clean DNS falls back immediately to direct IP-literal DoH.
-    pub(crate) fn clean_dns_proxy(&self) -> Option<(String, String, String)> {
+    /// Loopback authenticated HTTP proxy credentials for agent-originated traffic
+    /// (Tailscale Clean DNS, SMS forwarding). Returns `None` whenever Mihomo is
+    /// off, in D3 backoff, restarting, or in `Direct` mode so callers use direct
+    /// routing immediately.
+    pub(crate) fn local_proxy(&self) -> Option<(String, String, String)> {
         let s = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !matches!(s.phase, Phase::Running | Phase::Reloading) {
             return None;
@@ -2260,10 +2261,10 @@ rules:
     }
 
     #[test]
-    fn clean_dns_proxy_gates_on_running_and_non_direct_mode() {
+    fn local_proxy_gates_on_running_and_non_direct_mode() {
         let dir = test_dir::TestDir::new("clean-dns-proxy-gate");
         let m = Mihomo::for_test(dir.path().to_path_buf());
-        assert!(m.clean_dns_proxy().is_none());
+        assert!(m.local_proxy().is_none());
 
         {
             let mut s = m.shared.lock().unwrap();
@@ -2272,25 +2273,25 @@ rules:
             s.secret = Some("s3cr3t".into());
         }
         assert_eq!(
-            m.clean_dns_proxy(),
+            m.local_proxy(),
             Some((download::PROXY.to_string(), download::USER.to_string(), "s3cr3t".to_string()))
         );
 
-        // Direct mode -> direct IP-literal DoH (no proxy hop)
+        // Direct mode -> direct routing (no proxy hop)
         m.shared.lock().unwrap().mode = Some(routing::Mode::Direct);
-        assert!(m.clean_dns_proxy().is_none());
+        assert!(m.local_proxy().is_none());
 
-        // D3 Backoff -> direct IP-literal DoH
+        // D3 Backoff -> direct routing
         {
             let mut s = m.shared.lock().unwrap();
             s.mode = Some(routing::Mode::Rule);
             s.phase = Phase::Backoff;
         }
-        assert!(m.clean_dns_proxy().is_none());
+        assert!(m.local_proxy().is_none());
 
         // Recovery back to Running -> proxy mode re-engaged
         m.shared.lock().unwrap().phase = Phase::Running;
-        assert!(m.clean_dns_proxy().is_some());
+        assert!(m.local_proxy().is_some());
     }
 
     /// v4 release blocker: while the relay holds the network lock (an

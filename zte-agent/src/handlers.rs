@@ -70,6 +70,7 @@ impl AppState {
         tailscale.set_mihomo(&mihomo);
         mihomo.set_tailscale(&tailscale);
         tailscale.sync_mihomo_exit_state();
+        let sms_forward = Arc::new(SmsForwarder::with_mihomo(Arc::clone(&mihomo)));
         Self {
             wifi_relay,
             mihomo,
@@ -91,7 +92,7 @@ impl AppState {
             scheduler: Arc::new(Scheduler::new()),
             speedtest: crate::speedtest::SpeedTest::new(),
             charge_limit: Arc::new(ChargeLimitEnforcer::new()),
-            sms_forward: Arc::new(SmsForwarder::new()),
+            sms_forward,
             tailscale,
             ttl: Arc::new(crate::ttl::TtlManager::new()),
             wireguard: Arc::new(crate::wireguard::WireGuardManager::new()),

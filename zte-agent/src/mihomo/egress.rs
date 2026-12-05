@@ -342,6 +342,11 @@ pub(crate) fn relay_route(v6: bool) -> bool {
     netlink::route_get(PROBES[usize::from(v6)].parse().unwrap()).is_some_and(|(route, _)| route.device == RELAY_IFACE)
 }
 
+/// True when either the IPv4 or IPv6 un-marked default route exits via the Wi-Fi relay (`ath20`).
+pub(crate) fn has_relay_route() -> bool {
+    relay_route(false) || relay_route(true)
+}
+
 mod netlink {
     // Only Linux asks the kernel; elsewhere the parsing is for tests.
     #![cfg_attr(not(target_os = "linux"), allow(dead_code))]

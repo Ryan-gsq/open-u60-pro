@@ -1160,7 +1160,7 @@ impl TailscaleManager {
                 .mihomo
                 .get()
                 .and_then(Weak::upgrade)
-                .and_then(|m| m.clean_dns_proxy())
+                .and_then(|m| m.local_proxy())
             {
                 clean_dns::UpstreamMode::Proxy {
                     addr,
