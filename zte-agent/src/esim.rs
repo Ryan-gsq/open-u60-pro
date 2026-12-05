@@ -1295,12 +1295,22 @@ fn read_data_connection() -> Option<Value> {
     crate::ubus::call_bounded("zwrt_data", "get_wwaniface", Some(r#"{"source_module":"zte_topsw_data","cid":1}"#), 2).ok()
 }
 
+fn data_connected_with(
+    mut relay_route: impl FnMut(bool) -> bool,
+    read_mobile: impl FnOnce() -> Option<Value>,
+) -> bool {
+    relay_route(false)
+        || relay_route(true)
+        || read_mobile().is_some_and(|data| crate::esim_network::bearer_reported_connected(&data))
+}
+
 fn data_connected() -> bool {
-    // Download and receipt delivery need a usable IP bearer, not the firmware's
+    // Download and receipt delivery need a usable IP bearer on either the active
+    // Wi-Fi relay (`ath20`) or cellular mobile data, not the firmware's
     // sometimes-stale `enable` preference. Keep the stricter enabled check in
     // profile handover, where it prevents automatic recovery from overriding
     // a deliberate mobile-data-off choice.
-    read_data_connection().is_some_and(|data| crate::esim_network::bearer_reported_connected(&data))
+    data_connected_with(crate::mihomo::egress::relay_route, read_data_connection)
 }
 
 fn recovery_current(inner: &Arc<Inner>, generation: u64, revision: u64, target: &str) -> bool {
@@ -1464,7 +1474,7 @@ pub fn download_start(state: &AppState, body: &[u8]) -> (u16, Value) {
     if !data_connected() {
         return error(
             409,
-            "the router has no mobile data connection; downloads use the router's own internet",
+            "the router has no mobile data or Wi-Fi relay connection; downloads use the router's own internet",
         );
     }
     let Some(guard) = state.esim.acquire() else {
@@ -1735,7 +1745,8 @@ fn send_receipts(inner: &Arc<Inner>) -> bool {
 }
 
 /// Starts the background retry if receipts are waiting and no retry loop runs. It tries every
-/// `RECEIPT_RETRY` while the router has mobile data and stops when nothing retryable is left.
+/// `RECEIPT_RETRY` while the router has mobile data or a Wi-Fi relay route and stops when nothing
+/// retryable is left.
 fn ensure_receipt_retry(inner: &Arc<Inner>) {
     {
         let mut r = inner.receipts.lock().unwrap();
@@ -1787,7 +1798,7 @@ pub fn notifications_process(state: &AppState) -> (u16, Value) {
         return reloading_reply();
     }
     if !data_connected() {
-        return error(409, "the router has no mobile data connection");
+        return error(409, "the router has no mobile data or Wi-Fi relay connection");
     }
     let Some(guard) = state.esim.acquire() else {
         return busy();
@@ -2585,6 +2596,27 @@ mod tests {
                      rmnet_data0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\n";
         assert!(has_default_route(table));
         assert!(!has_default_route("Iface\tDestination\tGateway \tFlags\nbr-lan\t0000A8C0\t00000000\t0001\n"));
+    }
+
+    #[test]
+    fn data_connected_accepts_wifi_relay_or_mobile_bearer() {
+        assert!(data_connected_with(
+            |v6| !v6,
+            || panic!("IPv4 relay route should bypass ubus mobile lookup"),
+        ));
+        assert!(data_connected_with(
+            |v6| v6,
+            || panic!("IPv6 relay route should bypass ubus mobile lookup"),
+        ));
+        assert!(data_connected_with(
+            |_| false,
+            || Some(json!({"enable": 0, "connect_status": "connected"})),
+        ));
+        assert!(!data_connected_with(
+            |_| false,
+            || Some(json!({"enable": 1, "connect_status": "disconnected"})),
+        ));
+        assert!(!data_connected_with(|_| false, || None));
     }
 
     #[test]
